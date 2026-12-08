@@ -140,7 +140,7 @@ class TestQueryNameserver:
             answer=[_rrset("example.com", "A", 300, "1.2.3.4", "1.2.3.5")],
         )
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return resp
@@ -188,7 +188,7 @@ class TestQueryNameserver:
             ),
         }
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             rdtype = query.question[0].rdtype
@@ -237,7 +237,7 @@ class TestQueryNameserver:
     ) -> None:
         resp = _make_response("example.com", rdtype="A")
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return resp
@@ -255,7 +255,7 @@ class TestQueryNameserver:
     def test_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         resp = _make_response("example.com", rcode=dns.rcode.REFUSED)
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return resp
@@ -272,7 +272,7 @@ class TestQueryNameserver:
         assert result.records == []
 
     def test_nxdomain(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return _make_response(
@@ -291,7 +291,7 @@ class TestQueryNameserver:
         assert result.response_time_ms > 0
 
     def test_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             raise dns.exception.Timeout
@@ -309,7 +309,7 @@ class TestQueryNameserver:
     def test_connection_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             raise OSError("network unreachable")
@@ -336,12 +336,12 @@ class TestQueryNameserver:
             answer=[_rrset("example.com", "TXT", 60, '"hello world"')],
         )
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return truncated
 
-        def fake_tcp(
+        async def fake_tcp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return full
@@ -368,7 +368,7 @@ class TestQueryNameserver:
             "www.example.com", rdtype="A", answer=[cname, a]
         )
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return resp
@@ -398,7 +398,7 @@ class TestQueryDomain:
         )
         answers = {"1.1.1.1": "1.2.3.4", "8.8.8.8": "5.6.7.8"}
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return _make_response(
@@ -431,7 +431,7 @@ class TestQueryDomain:
         ]
         client = DNSClient(config)
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return _make_response(
@@ -452,7 +452,7 @@ class TestQueryDomain:
         client = DNSClient(config, nameservers=["1.1.1.1"])
         seen: list[RecordType] = []
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             rdtype = query.question[0].rdtype
@@ -480,7 +480,7 @@ class TestAsync:
             Config(use_system_resolver=False), nameservers=["1.1.1.1"]
         )
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             return _make_response(
@@ -506,7 +506,7 @@ class TestAsync:
             Config(use_system_resolver=False), nameservers=["1.1.1.1"]
         )
 
-        def fake_udp(
+        async def fake_udp(
             query: Message, server: str, timeout: float
         ) -> Message:
             domain = str(query.question[0].name)

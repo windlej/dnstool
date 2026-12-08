@@ -30,6 +30,19 @@ Each successful `dnstool backup <domain>` run does three things:
 You can hook notifications off the exit code, so a scheduler only acts when the
 DNS actually changed.
 
+Backups read records from the zone's **authoritative** servers by default
+(`backup_source = "authoritative"`). That matters for scheduling: recursive
+resolvers report a TTL that counts down, which in older versions made every
+run look `CHANGED`. Authoritative snapshots carry the real TTLs, so a TTL edit
+is reported as a change and nothing else is. Snapshots taken with
+`--source recursive` ignore TTLs when diffed.
+
+To fail a job on configuration problems as well as changes, add an audit step:
+
+```sh
+dnstool check example.com --fail-on critical --format markdown > report.md
+```
+
 > Note: the `[domains."<domain>".schedule]` block in `config.toml`
 > (`enabled`, `cron`, `notify_on_change`) is **documentation only**. It is
 > carried as metadata inside `dnstool track` entries for human reference and

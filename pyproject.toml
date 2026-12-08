@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dnstool"
-version = "0.1.0"
-description = "All-in-one DNS analysis tool with TUI interface"
+version = "0.2.0"
+description = "All-in-one DNS analysis tool: audits, DNSSEC validation, delegation health, lookups, traces, propagation, backups and a TUI"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "Jeremiah" }]
-keywords = ["dns", "tui", "dmarc", "dkim", "spf", "dnssec", "networking"]
+keywords = ["dns", "tui", "dmarc", "dkim", "spf", "dnssec", "mta-sts", "networking", "dig"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: System Administrators",
     "License :: OSI Approved :: MIT License",
@@ -21,16 +21,18 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: System :: Networking",
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
-    "dnspython>=2.4.0",
-    "textual>=0.47.0",
+    # [dnssec] pulls in `cryptography`, used for DNSSEC validation and DKIM key sizes.
+    "dnspython[dnssec]>=2.7.0",
+    "textual>=1.0.0",
     "tomli>=2.0.0; python_version < '3.11'",
-    "pyyaml>=6.0",
-    "typer>=0.9.0",
-    "rich>=13.0.0",
+    "typer>=0.16.0",
+    "rich>=13.7.0",
 ]
 
 [project.optional-dependencies]
@@ -67,3 +69,4 @@ disallow_untyped_defs = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -9,7 +9,9 @@ import pytest
 from dnstool.checks import (
     CHECK_REGISTRY,
     DEFAULT_DKIM_SELECTORS,
+    ProbeOptions,
     UnknownCheckError,
+    audit,
     run_checks,
     run_compliance,
     with_compliance_probes,
@@ -17,12 +19,14 @@ from dnstool.checks import (
 from dnstool.config import DEFAULT_CHECKS, Config
 from dnstool.dns_engine import DNSClient
 from dnstool.models import (
+    CheckSeverity,
     DNSRecord,
     DNSServerStatus,
     DomainResult,
     RecordType,
     ServerResponse,
 )
+from tests.conftest import FakeResolver
 
 TXT = RecordType.TXT
 
@@ -34,6 +38,13 @@ def _rec(
     **kwargs: object,
 ) -> DNSRecord:
     return DNSRecord(type=rtype, name=name, ttl=300, value=value, **kwargs)  # type: ignore[arg-type]
+
+
+def _split_txt(name: str, value: str) -> DNSRecord:
+    """A TXT record split into <=255-byte character-strings, as on the wire."""
+    chunks = [value[i : i + 255] for i in range(0, len(value), 255)]
+    presentation = " ".join(f'"{c}"' for c in chunks)
+    return _rec(TXT, name, presentation, txt_strings=chunks)
 
 
 def make_result(domain: str, *records: DNSRecord) -> DomainResult:
@@ -91,18 +102,35 @@ class TestDkim:
         result = make_result("example.com")
         assert run_checks(result, ["dkim"]).checks[0].severity.value == "warning"
 
-    def test_valid_key_is_pass(self) -> None:
+    def test_valid_key_is_pass(self, dkim_2048: str) -> None:
         result = make_result(
             "example.com",
             _rec(
                 TXT,
                 "google._domainkey.example.com.",
-                '"v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4"',
+                f'"v=DKIM1; k=rsa; p={dkim_2048}"',
             ),
         )
         check = run_checks(result, ["dkim"]).checks[0]
         assert check.severity.value == "pass"
         assert "google" in check.message
+        assert "2048-bit" in (check.details or "")
+
+    def test_1024_bit_key_is_warning(self, dkim_1024: str) -> None:
+        result = make_result(
+            "example.com",
+            _rec(TXT, "s1._domainkey.example.com.", f'"v=DKIM1; p={dkim_1024}"'),
+        )
+        check = run_checks(result, ["dkim"]).checks[0]
+        assert check.severity.value == "warning"
+        assert "1024" in (check.details or "")
+
+    def test_truncated_key_is_warning(self) -> None:
+        result = make_result(
+            "example.com",
+            _rec(TXT, "s1._domainkey.example.com.", '"v=DKIM1; p=MIGfMA0GCSqGSIb3DQEBAQUAA4"'),
+        )
+        assert run_checks(result, ["dkim"]).checks[0].severity.value == "warning"
 
     def test_record_without_key_is_warning(self) -> None:
         result = make_result(
@@ -410,12 +438,13 @@ class TestRunChecks:
         assert report.domain == "example.com"
         assert report.checked_at.tzinfo is not None
         assert report.critical_issues  # everything missing
-        assert report.score == 0.0
+        # dmarc/spf/ns critical (0), dkim/dnssec/soa warning (0.5); info is neutral.
+        assert report.score == 25.0
 
-    def test_score_counts_passes(self) -> None:
+    def test_score_counts_passes(self, dkim_2048: str) -> None:
         records = [
-            _rec(TXT, "_dmarc.example.com.", '"v=DMARC1; p=reject"'),
-            _rec(TXT, "google._domainkey.example.com.", '"v=DKIM1; k=rsa; p=abc"'),
+            _rec(TXT, "_dmarc.example.com.", '"v=DMARC1; p=reject; rua=mailto:d@example.com"'),
+            _split_txt("google._domainkey.example.com.", f"v=DKIM1; k=rsa; p={dkim_2048}"),
             _rec(TXT, "example.com.", '"v=spf1 -all"'),
             _rec(RecordType.DNSKEY, "example.com.", "257 3 8 AwEAAaetbp6lk..."),
             _rec(RecordType.MX, "example.com.", "10 mail.example.com.", priority=10),
@@ -446,179 +475,150 @@ class TestRunChecks:
         )
 
 
-def _probe_client(monkeypatch: pytest.MonkeyPatch) -> DNSClient:
-    client = DNSClient(
-        Config(use_system_resolver=False), nameservers=["1.1.1.1"]
-    )
-
-    def fqdn(name: str) -> str:
-        return name if name.endswith(".") else f"{name}."
-
-    def fake_query(
-        self, domain: str, record_types: list[RecordType] | None = None
-    ) -> DomainResult:
-        if domain == "example.com":
-            if RecordType.TXT in (record_types or []):
-                return make_result(domain, _rec(TXT, "example.com.", '"v=spf1 -all"'))
-            return make_result(
-                domain,
-                _rec(RecordType.DNSKEY, "example.com.", "257 3 8 AwEAAaetbp6lk..."),
-            )
-        if domain == "_dmarc.example.com":
-            return make_result(domain, _rec(TXT, fqdn(domain), '"v=DMARC1; p=reject"'))
-        if domain == "google._domainkey.example.com":
-            return make_result(domain, _rec(TXT, fqdn(domain), '"v=DKIM1; k=rsa; p=abc"'))
-        return make_result(domain)
-
-    monkeypatch.setattr(DNSClient, "query_domain", fake_query)
+def _client(fake: FakeResolver) -> DNSClient:
+    client = DNSClient(Config(use_system_resolver=False), nameservers=["192.0.2.53"])
+    client._resolver = fake
     return client
 
 
+def _no_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def none(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr("dnstool.checks.discover_delegation", none)
+
+
 class TestProbes:
-    def test_with_compliance_probes_adds_missing_lookups(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_probes_add_dmarc_dkim_and_root_txt(
+        self, monkeypatch: pytest.MonkeyPatch, dkim_2048: str
     ) -> None:
-        client = _probe_client(monkeypatch)
+        _no_delegation(monkeypatch)
+        fake = FakeResolver()
+        fake.add_txt("example.com", "v=spf1 -all")
+        fake.add_txt("_dmarc.example.com", "v=DMARC1; p=reject")
+        fake.add_txt("google._domainkey.example.com", f"v=DKIM1; k=rsa; p={dkim_2048}")
         base = make_result(
             "example.com",
             _rec(RecordType.MX, "example.com.", "10 mail.example.com.", priority=10),
         )
 
-        augmented = with_compliance_probes(base, client)
+        augmented = with_compliance_probes(base, _client(fake))
         txt_names = {r.name for r in augmented.unique_records.get(TXT, [])}
         assert "_dmarc.example.com." in txt_names
         assert "google._domainkey.example.com." in txt_names
         assert "example.com." in txt_names
-        assert RecordType.DNSKEY in augmented.unique_records
+        assert augmented.probes.mail is not None
+        assert augmented.probes.spf is not None
+        assert augmented.probes.spf.records == ["v=spf1 -all"]
 
-    def test_with_compliance_probes_skips_existing_types(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client = _probe_client(monkeypatch)
-        base = make_result(
-            "example.com",
-            _rec(TXT, "example.com.", '"v=spf1 -all"'),
-            _rec(RecordType.DNSKEY, "example.com.", "257 3 8 AwEAAaetbp6lk..."),
-            _rec(RecordType.DS, "example.com.", "12345 8 2 4b984c967e6d..."),
-        )
+    def test_existing_types_are_not_refetched(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _no_delegation(monkeypatch)
+        fake = FakeResolver()
+        base = make_result("example.com", _rec(RecordType.SOA, "example.com.", "x"))
+        with_compliance_probes(base, _client(fake), ["soa_best_practices", "caa_best_practices"])
+        assert ("example.com.", "SOA") not in fake.queries
+        assert ("example.com.", "CAA") in fake.queries
 
-        augmented = with_compliance_probes(base, client)
-        assert "example.com." in {r.name for r in augmented.unique_records.get(TXT, [])}
+    def test_audit_fresh_query(self, monkeypatch: pytest.MonkeyPatch, dkim_2048: str) -> None:
+        _no_delegation(monkeypatch)
+        fake = FakeResolver()
+        fake.add_txt("example.com", "v=spf1 -all")
+        fake.add_txt("_dmarc.example.com", "v=DMARC1; p=reject")
+        fake.add_txt("google._domainkey.example.com", f"v=DKIM1; k=rsa; p={dkim_2048}")
 
-    def test_run_compliance_fresh_query(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client = _probe_client(monkeypatch)
-        report = run_compliance("example.com", client=client)
+        async def fake_query(
+            self: DNSClient, domain: str, record_types: object = None
+        ) -> DomainResult:
+            return make_result(domain)
+
+        monkeypatch.setattr(DNSClient, "query_domain_async", fake_query)
+        report = run_compliance("example.com", client=_client(fake))
         severities = {c.name: c.severity.value for c in report.checks}
         assert severities["dmarc"] == "pass"
         assert severities["dkim"] == "pass"
         assert severities["spf"] == "pass"
-        assert severities["dnssec"] == "pass"
 
-    def test_dkim_selectors_present(self) -> None:
-        expected = {
-            "default",
-            "selector1",
-            "selector2",
-            "selector3",
-            "google",
-            "k1",
-            "s1",
-            "s2",
-            "dkim",
-            "mail",
-        }
-        assert "google" in DEFAULT_DKIM_SELECTORS
-        assert set(DEFAULT_DKIM_SELECTORS) == expected
+    def test_nxdomain_short_circuits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from dnstool.authority import DelegationReport
+
+        async def nx(domain: str, *args: object, **kwargs: object) -> DelegationReport:
+            return DelegationReport(domain=domain + ".", nxdomain=True)
+
+        monkeypatch.setattr("dnstool.checks.discover_delegation", nx)
+        result = audit(make_result("nope.example"), _client(FakeResolver()))
+        assert [c.name for c in result.report.checks] == ["domain_exists"]
+        assert result.report.checks[0].severity is CheckSeverity.CRITICAL
+
+    def test_probe_failure_is_recorded_not_raised(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _no_delegation(monkeypatch)
+
+        async def boom(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("spf exploded")
+
+        monkeypatch.setattr("dnstool.checks.analyze_spf", boom)
+        fake = FakeResolver()
+        fake.add_txt("example.com", "v=spf1 -all")
+        augmented = with_compliance_probes(make_result("example.com"), _client(fake), ["spf"])
+        assert any("spf exploded" in e for e in augmented.probes.errors)
+        # Falls back to record-only analysis of the fetched TXT record.
+        assert run_checks(augmented, ["spf"]).checks[0].severity.value == "pass"
+
+    def test_dkim_selectors_include_major_providers(self) -> None:
+        for selector in ("google", "selector1", "selector2", "k1", "s1", "default", "fm1"):
+            assert selector in DEFAULT_DKIM_SELECTORS
+
+    def test_probe_options_merge_config_selectors(self) -> None:
+        cfg = Config(dkim_selectors=["corp2024"])
+        opts = ProbeOptions.from_config(cfg, "example.com")
+        assert "corp2024" in opts.dkim_selectors
+        assert "google" in opts.dkim_selectors
 
     def test_probe_cname_dmarc_attributed_to_query_name(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def fake_query(self: object, domain: str, record_types=None) -> DomainResult:
-            if domain == "_dmarc.example.com":
-                return make_result(
-                    domain,
-                    _rec(
-                        RecordType.CNAME,
-                        "_dmarc.example.com.",
-                        "dmarc.alias.example.net.",
-                    ),
-                    _rec(TXT, "dmarc.alias.example.net.", '"v=DMARC1; p=reject"'),
-                )
-            return make_result(domain)
-
-        client = DNSClient(Config(use_system_resolver=False))
-        monkeypatch.setattr(DNSClient, "query_domain", fake_query)
+        _no_delegation(monkeypatch)
+        fake = FakeResolver()
+        fake.alias("_dmarc.example.com", "dmarc.alias.example.net")
+        fake.add_txt("dmarc.alias.example.net", "v=DMARC1; p=reject")
         base = make_result("example.com", _rec(TXT, "example.com.", '"v=spf1 -all"'))
 
-        augmented = with_compliance_probes(base, client)
+        augmented = with_compliance_probes(base, _client(fake))
         dmarc_records = [
-            r
-            for r in augmented.unique_records.get(TXT, [])
-            if r.name == "_dmarc.example.com."
+            r for r in augmented.unique_records.get(TXT, []) if r.name == "_dmarc.example.com."
         ]
         assert len(dmarc_records) == 1
-        assert "easydmarc" not in dmarc_records[0].name
         report = run_checks(augmented, ["dmarc"])
         assert report.checks[0].severity.value == "pass"
 
     def test_probe_cname_dkim_attributed_to_query_name(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, dkim_2048: str
     ) -> None:
-        def fake_query(self: object, domain: str, record_types=None) -> DomainResult:
-            if domain == "selector1._domainkey.example.com":
-                return make_result(
-                    domain,
-                    _rec(
-                        RecordType.CNAME,
-                        "selector1._domainkey.example.com.",
-                        "selector1-example-com._domainkey.example.onmicrosoft.com.",
-                    ),
-                    _rec(
-                        TXT,
-                        "selector1-example-com._domainkey.example.onmicrosoft.com.",
-                        '"v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4"',
-                    ),
-                )
-            if domain == "_dmarc.example.com":
-                return make_result(
-                    domain, _rec(TXT, "_dmarc.example.com.", '"v=DMARC1; p=reject"')
-                )
-            return make_result(domain)
+        _no_delegation(monkeypatch)
+        fake = FakeResolver()
+        target = "selector1-example-com._domainkey.example.onmicrosoft.com"
+        fake.alias("selector1._domainkey.example.com", target)
+        fake.add_txt(target, f"v=DKIM1; k=rsa; p={dkim_2048}")
+        fake.add_txt("_dmarc.example.com", "v=DMARC1; p=reject")
 
-        client = DNSClient(Config(use_system_resolver=False))
-        monkeypatch.setattr(DNSClient, "query_domain", fake_query)
-        base = make_result("example.com")
-
-        augmented = with_compliance_probes(base, client)
+        augmented = with_compliance_probes(make_result("example.com"), _client(fake))
         report = run_checks(augmented, ["dkim"])
         assert report.checks[0].severity.value == "pass"
         assert "selector1" in report.checks[0].message
+        assert augmented.probes.mail is not None
+        assert augmented.probes.mail.dkim[0].alias_of == target + "."
 
     def test_probe_foreign_txt_without_cname_link_is_dropped(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def fake_query(self: object, domain: str, record_types=None) -> DomainResult:
-            if domain == "s1._domainkey.example.com":
-                # A bare foreign TXT with no CNAME tying it to the query name.
-                return make_result(
-                    domain,
-                    _rec(
-                        TXT,
-                        "s1.domainkey.u24.w1201.sendgrid.net.",
-                        '"v=DKIM1; p=abc"',
-                    ),
-                )
-            return make_result(domain)
-
-        client = DNSClient(Config(use_system_resolver=False))
-        monkeypatch.setattr(DNSClient, "query_domain", fake_query)
-        base = make_result("example.com")
-
-        augmented = with_compliance_probes(base, client)
-        txt_records = augmented.unique_records.get(TXT, [])
+        _no_delegation(monkeypatch)
+        fake = FakeResolver()
+        # A bare foreign TXT in the answer, with no CNAME tying it to the query name.
+        fake.add(
+            "s1._domainkey.example.com",
+            "TXT",
+            [_rec(TXT, "s1.domainkey.u24.w1201.sendgrid.net.", '"v=DKIM1; p=abc"')],
+        )
+        augmented = with_compliance_probes(make_result("example.com"), _client(fake))
         assert all(
-            r.name != "s1._domainkey.example.com."
-            for r in txt_records
+            r.name != "s1._domainkey.example.com." for r in augmented.unique_records.get(TXT, [])
         )

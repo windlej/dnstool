@@ -1,32 +1,19 @@
 # Using dnstool
 
-`dnstool` is an all-in-one DNS analysis tool. It is a stateless, one-shot CLI
-wrapped by a Textual TUI. Every operation works from the terminal with no
-daemon or server; the "platform" is just this tool plus a few plain-text files
-under `~/.config/dnstool/`.
-
-This guide covers installing, configuring, using the TUI, and the CLI command
-reference. For OS-scheduled periodic backups see
-[scheduling.md](scheduling.md).
+`dnstool` is a one-shot CLI wrapped by a Textual TUI. It needs no daemon or
+server. Its only state is a few plain-text files under `~/.config/dnstool/`.
+For periodic backups, see [scheduling.md](scheduling.md).
 
 ## Contents
 
 1. [Installation](#installation)
-2. [First run & configuration](#first-run--configuration)
-3. [The TUI](#the-tui)
-   - [Dashboard](#dashboard)
-   - [Check screen](#check-screen)
-   - [Backup screen](#backup-screen)
-   - [Diff screen](#diff-screen)
-   - [Track screen](#track-screen)
-4. [CLI reference](#cli-reference)
-5. [Where data is stored](#where-data-is-stored)
-6. [Concepts](#concepts)
+2. [Configuration](#configuration)
+3. [CLI reference](#cli-reference)
+4. [The TUI](#the-tui)
+5. [How the checks work](#how-the-checks-work)
+6. [Where data is stored](#where-data-is-stored)
 
 ## Installation
-
-Create a virtual environment, install the package, and install the `dnstool`
-entry point:
 
 ```sh
 python -m venv .venv
@@ -34,236 +21,214 @@ python -m venv .venv
 .venv/bin/dnstool --help
 ```
 
-Requires Python 3.10+. No root privileges or network daemons are needed.
+Requires Python 3.10+. `dnstool` needs outbound UDP and TCP port 53 to arbitrary
+servers: it talks to the root, TLD and authoritative servers directly, not only
+to your resolver. MTA-STS checks also fetch one HTTPS URL per domain.
 
-## First run & configuration
+## Configuration
 
-`dnstool` works out of the box with sensible defaults: it queries Google,
-Cloudflare, Quad9, and OpenDNS, and runs DMARC/DKIM/SPF/DNSSEC plus
-best-practice checks.
-
-To see and edit the defaults, generate a config file:
+Everything works with defaults. To see and edit them:
 
 ```sh
-.venv/bin/dnstool init-config
-# overwrite an existing config:
-.venv/bin/dnstool init-config --force
+dnstool init-config          # writes ~/.config/dnstool/config.toml
+dnstool init-config --force  # overwrite
 ```
-
-The config lives at `~/.config/dnstool/config.toml`. Key settings:
 
 | Setting | Purpose |
-|---------|---------|
-| `nameservers` | DNS servers to query (IP, optional `label`, `timeout`) |
-| `use_system_resolver` | Also query the OS resolver |
-| `timeout` | Query timeout in seconds |
-| `record_types` | Record types to fetch by default |
-| `checks` | Compliance checks to run |
-| `max_snapshots` | Keep at most this many backups per domain |
-| `[domains."example.com"]` | Per-domain overrides (`record_types`, `checks`, `tags`) |
-| `[domains."example.com".backup]` | Per-domain backup settings (`max_snapshots`) |
+|---|---|
+| `nameservers` | Recursive resolvers to query (`ip`, optional `label`, `timeout`) |
+| `use_system_resolver` | Also query the OS resolver(s) |
+| `timeout` | Per-query timeout in seconds |
+| `record_types` | Record types fetched by `check`/`backup` |
+| `checks` | Checks to run (`dnstool checks` lists them) |
+| `dkim_selectors` | Extra DKIM selectors to probe; selectors can't be listed through DNS |
+| `hygiene_hosts` | Hostname labels probed for dangling CNAMEs (default: ~55 common ones) |
+| `test_axfr` | Attempt a zone transfer against each authoritative server |
+| `fetch_mta_sts` | Fetch the MTA-STS policy over HTTPS |
+| `backup_source` | `authoritative` (default) or `recursive` |
+| `max_snapshots` | Snapshots kept per domain |
+| `[domains."example.com"]` | Per-domain `record_types`, `checks`, `dkim_selectors`, `tags` |
+| `[domains."example.com".backup]` | Per-domain `record_types`, `max_snapshots` |
 | `[domains."example.com".schedule]` | Schedule metadata (see `scheduling.md`) |
 
-Config entries take effect at launch, so edits require restarting the TUI (a
-plain TTY restart) — nothing is read at runtime.
-
-## The TUI
-
-Launch the TUI:
-
-```sh
-.venv/bin/dnstool tui
-# with an explicit config:
-.venv/bin/dnstool tui -c /path/to/config.toml
-```
-
-The TUI is keyboard-first. Open the **command palette** with `Ctrl+P` and type
-the name of anything you want to run (`check`, `backup`, `diff`, `track`,
-`dashboard`). `Escape` on any screen returns you to the dashboard.
-
-### Dashboard
-
-The landing screen. It lists **tracked domains** — domains you have added via
-the *Track* screen or `dnstool track`. If nothing is tracked yet, it shows
-"No domains tracked".
-
-| Column | Meaning |
-|--------|---------|
-| Domain | The tracked domain |
-| Status | `enabled` / `disabled` (from the schedule metadata) |
-| Last Snapshot | Timestamp of the newest backup, or `-` if none |
-| Records | Record count in the newest snapshot |
-| Score | Compliance score (reserved) |
-
-Header buttons (or the equivalent key bindings):
-
-| Button / Key | Action |
-|--------------|--------|
-| `Check Domain` | Prompt for a domain, then run compliance checks |
-| `r` | Refresh the dashboard table |
-| `b` | Backup the selected row's domain |
-| `d` | Diff the selected row's domain |
-| `enter` | Run compliance checks for the selected row's domain |
-| `Manage` | Open the *Track* screen |
-
-### Check screen
-
-Reached from the dashboard (`enter` on a row, or `Check Domain`) or the command
-palette. It queries the domain and, when the DNS answers, renders:
-
-- A **compliance score** out of 100 (green if ≥ 80, amber if ≥ 50, red below).
-- A **checks table** — one row per check: `Severity`, `Check`, `Message`,
-  `Details`.
-- A **records table** — the deduplicated records found across all queried
-  nameservers: `Type`, `Name`, `TTL`, `Value`.
-
-Keys: `b` takes a backup of the same domain, `Escape` returns to the dashboard.
-
-### Backup screen
-
-Reached via `b` on a check/dashboard row or the command palette. Captures a
-snapshot of the domain's DNS records, persists it to
-`~/.config/dnstool/backups/<domain>/`, and shows the timestamp, total record
-count, per-type counts, and the saved path.
-
-The screen reports success or a failure message. `Escape` returns to the
-dashboard. Backup data feeds the dashboard's snapshot columns and the *Diff*
-screen.
-
-### Diff screen
-
-Reached via `d` on a dashboard row or the command palette. Shows the snapshots
-available for the domain (each with its timestamp and record count) and a
-**Compute Diff** button. Press it (or `enter`) to compare the two most recent
-snapshots.
-
-The diff table is populated from the selected pair:
-
-- `+` rows are records **added** between the old and new snapshot.
-- `-` rows are records **removed**.
-- `~` rows are records whose values/attributes **changed** (shows the old → new
-  field changes).
-
-If there aren't at least two snapshots, or the snapshots are identical, the
-screen notifies you instead of showing a table. `Escape` returns to the
-dashboard.
-
-### Track screen
-
-Reached via the dashboard's `Manage` button or the command palette. Manages the
-tracked-domains list that the dashboard displays:
-
-- **Add Domain** — type a domain and press `Track`.
-- **Tracked Domains** — the current list; highlight one and press `Untrack` to
-  remove it.
-
-Tracking does not query DNS; it only remembers the domain so the dashboard and
-scheduled backups know what to look at. `Escape` returns to the dashboard.
+Upgrading from 0.1: if your `checks` list is exactly the old default list, it
+is upgraded to the new defaults automatically. Custom lists are left alone, so
+add the new check names yourself if you want them.
 
 ## CLI reference
 
-All commands support `--json` for machine-readable output and `-c/--config`
-for a non-default config path.
+Most commands take `--json` for machine-readable output and `-c/--config PATH`.
 
-### `check`
-
-```sh
-dnstool check <domain> [-n 8.8.8.8 ...] [-t A] [-t MX] [--json] [-c PATH]
-```
-
-Queries the domain's records and runs the configured compliance checks,
-printing a record summary and a per-check report with a score out of 100.
-
-### `backup`
+### `check`: audit a domain
 
 ```sh
-dnstool backup <domain> [-o FILE] [--json] [-c PATH]
+dnstool check example.com
+dnstool check example.com --only email          # categories: email dnssec delegation records hygiene
+dnstool check example.com --only spf,dmarc --skip bimi
+dnstool check example.com -A                    # fetch records from the authoritative servers
+dnstool check example.com --selector s2024      # extra DKIM selector(s)
+dnstool check example.com --axfr                # also test zone transfers
+dnstool check example.com -r -v                 # print records and every detail
+dnstool check example.com -f markdown > report.md
+dnstool check example.com --json
+dnstool check example.com --fail-on critical    # exit 1 on any critical finding
 ```
 
-Captures a snapshot of all DNS records, persists it under
-`~/.config/dnstool/backups/`, diffs it against the previous snapshot, and
-appends a line to the domain's history log.
+Exit codes: `0` done, `1` a finding reached the `--fail-on` level, `2` error.
 
-Exit codes (script-friendly):
-
-| Code | Meaning |
-|------|---------|
-| `0` | Success; no change (or first backup for the domain) |
-| `1` | Success; DNS records changed since the last backup |
-| `2` | Error (e.g. DNS query timeout) |
-
-### `diff`
+### `lookup`: dig-style queries
 
 ```sh
-dnstool diff <domain> [--snapshot1 TS] [--snapshot2 TS] [--json]
+dnstool lookup example.com                       # A via the first configured resolver
+dnstool lookup example.com MX TXT -s 1.1.1.1 -s 8.8.8.8
+dnstool lookup example.com SOA -s auth --dnssec  # every authoritative server, no recursion
+dnstool lookup example.com A -s all              # every configured resolver
+dnstool lookup 192.0.2.1                         # an IP does a PTR lookup
+dnstool lookup example.com TXT --tcp --full      # TCP; show authority/additional
+dnstool lookup example.com --short               # answer data only
 ```
 
-Diffs two snapshots of a domain. Defaults to the two most recent snapshots;
-`--snapshot1`/`--snapshot2` accept a full ISO timestamp or a unique prefix.
-Prints added/removed/changed records.
+All server × type combinations are queried in parallel. Each response shows
+the rcode, flags, EDNS payload, transport and timing.
 
-### `track`
+### `trace`: resolve from the root
 
 ```sh
-dnstool track <domain>          # start tracking a domain
-dnstool track --list            # list tracked domains
-dnstool track <domain> --remove # stop tracking a domain
-dnstool track --list --json     # JSON output
+dnstool trace www.example.com
+dnstool trace example.com MX --json
 ```
 
-Manages the tracked-domains list. The schedule settings in `config.toml` are
-carried as metadata used by the dashboard's Status column (see
-`scheduling.md`).
+Shows every hop: the zone, which server answered, response time, the referral
+it handed out (NS set, whether a DS was present, and how many glue records),
+and the final answer. Exit code `1` if resolution fails.
 
-### `init-config`
+### `delegation`: nameserver health
 
 ```sh
-dnstool init-config [--force]
+dnstool delegation example.com
+dnstool delegation example.com --axfr
 ```
 
-Writes a default `~/.config/dnstool/config.toml`. Fails without `--force` if
-one already exists.
+Compares the parent's NS set and glue with the zone's own NS records, then
+probes every nameserver address directly for the authoritative (AA) flag, SOA
+serial, response time, TCP and EDNS support, open recursion and, optionally,
+AXFR.
 
-### `version`
+### `propagation`: has a change reached the resolvers?
 
 ```sh
-dnstool version
+dnstool propagation www.example.com A
+dnstool propagation example.com MX --watch 15            # re-check until consistent
+dnstool propagation example.com A --resolver corp=10.0.0.53 --resolver 1.1.1.1
 ```
 
-Prints the installed version.
+Asks the authoritative servers for the current answer and compares it with 15
+public resolvers. Public resolvers are anycast, so you see the instance nearest
+to you. When the authoritative servers rotate or geo-target their answers, only
+the response code and CNAME chain are compared. Exit code `0` when consistent,
+`1` otherwise.
 
-### `tui`
+### `bench`: resolver performance
 
 ```sh
-dnstool tui [-c PATH]
+dnstool bench
+dnstool bench --resolver 1.1.1.1 --resolver home=192.168.1.1 --rounds 5
+dnstool bench --name example.com --name example.net
 ```
 
-Launches the TUI dashboard.
+### `backup` / `diff`: change tracking
+
+```sh
+dnstool backup example.com                 # snapshot from the authoritative servers
+dnstool backup example.com --source recursive
+dnstool diff example.com                   # latest two snapshots
+dnstool diff example.com --snapshot1 20260901 --snapshot2 20260915
+```
+
+Backups read the zone's own servers by default, so the TTLs are the configured
+values and TTL changes show up in diffs. Snapshots taken from recursive
+resolvers ignore TTLs when diffed, because caches count them down. Exit codes
+for `backup`: `0` no change (or first backup), `1` changed, `2` error.
+
+### `track`, `checks`, `init-config`, `version`, `tui`
+
+```sh
+dnstool track example.com | --list | example.com --remove
+dnstool checks           # list every check and its category
+dnstool tui
+```
+
+## The TUI
+
+```sh
+dnstool tui
+```
+
+The dashboard is home. Every tool opens on top of it, and `Escape` goes back
+one screen. Global keys (when no text field has focus):
+
+| Key | Tool |
+|---|---|
+| `c` | Check (audit) a domain |
+| `l` | Lookup / trace |
+| `n` | Delegation & nameservers |
+| `p` | Propagation |
+| `b` / `d` | Backup / diff (the selected domain on the dashboard) |
+| `t` | Manage tracked domains |
+| `h` | Home (dashboard) |
+| `Ctrl+P` | Command palette |
+| `q` | Quit |
+
+- **Dashboard**: tracked domains with score, critical and warning counts, last
+  snapshot and last change. `a` audits every tracked domain concurrently;
+  `Enter` opens the full check.
+- **Check**: score and per-category scores, plus tabs:
+  - **Findings**: sorted worst first. The panel below shows details and the
+    suggested fix for the highlighted row.
+  - **Records**
+  - **Delegation**: the nameserver table and root trace.
+  - **Email**: the SPF include tree, DKIM keys, MX hosts with reverse DNS,
+    MTA-STS, TLS-RPT, BIMI and DMARC.
+
+  `r` re-runs, `b` backs up, `e` exports a Markdown report to the current
+  directory.
+- **Lookup**: name, type, server (`IP`, `all` or `auth`), and toggles for
+  DNSSEC, TCP, full sections and trace-from-root. Results accumulate in the
+  log, so you can compare runs.
+- **Delegation**: the same output as the CLI. `x` tests zone transfers.
+- **Propagation**: `w` toggles watch mode (re-checks every 15 seconds and rings
+  the bell when everything is consistent).
+- **Backup**: takes a snapshot, logs it, and shows what changed since the last
+  one. `d` opens the diff.
+- **Diff**: pick any two snapshots with space, then `D`.
+
+## How the checks work
+
+Running `check` has two phases:
+
+1. **Gather.** The base record query and an iterative trace from the root run
+   concurrently. The trace finds the zone apex, the parent's delegation and
+   every authoritative server. Then the email, SPF, DNSSEC and hygiene
+   analyses run concurrently through a shared, de-duplicating resolver cache.
+2. **Evaluate.** Each check reads what it needs and returns one or more
+   findings, with a severity, details and a suggested fix.
+
+Checks degrade gracefully. If an analysis fails (for example, the network
+blocks port 53 to the root servers), the failure is listed as a probe error
+and checks fall back to the records they have.
+
+Scoring: a pass earns full credit, a warning half, a critical none;
+informational findings are excluded. A domain that doesn't exist (NXDOMAIN)
+gets one critical `domain_exists` finding instead of a list of misleading
+"missing record" failures.
 
 ## Where data is stored
 
-Everything lives under `~/.config/dnstool/`:
-
 | Path | Contents |
-|------|----------|
-| `config.toml` | Configuration (see above) |
-| `backups/<domain>/<timestamp>.json` | Snapshot files; one per backup |
-| `tracked/<domain>.json` | Tracked domain + schedule metadata |
-| `history/<domain>.log` | Append-only change log (one line per backup run) |
+|---|---|
+| `~/.config/dnstool/config.toml` | Configuration |
+| `backups/<domain>/<timestamp>.json` | Snapshots (plain JSON, with their `source`) |
+| `tracked/<domain>.json` | Tracked domains |
+| `history/<domain>.log` | One line per backup run: `INITIAL`, `NO_CHANGE` or `CHANGED` |
 
-Snapshots are plain JSON, so nothing is lost if you delete the tool — the files
-are yours to read, version, or archive.
-
-## Concepts
-
-- **Snapshot** — a point-in-time backup of every DNS record for a domain,
-  stored as JSON.
-- **Compliance check** — a single rule evaluated against a domain's records
-  (`dmarc`, `dkim`, `spf`, `dnssec`, and the `*_best_practices` rules). Each
-  check returns `pass`, `warning`, `critical`, or `info`; the report's score is
-  the fraction of passes.
-- **Tracked domain** — a domain in the registry the dashboard and schedulers
-  operate on. Tracking is separate from backing up: you can back up a domain
-  without tracking it, but the dashboard only shows tracked ones.
-- **Diff** — the added/removed/changed records between two snapshots of the
-  same domain.
+Snapshots are plain JSON: read them, version them, or archive them as you like.

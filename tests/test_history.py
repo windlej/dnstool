@@ -29,11 +29,14 @@ def _rec(
     return DNSRecord(type=rtype, name=name, ttl=300, value=value, **kwargs)
 
 
-def _seed_snapshot(day: int, *records: DNSRecord) -> DomainSnapshot:
+def _seed_snapshot(
+    day: int, *records: DNSRecord, source: str = "authoritative"
+) -> DomainSnapshot:
     return DomainSnapshot(
         domain="example.com",
         captured_at=datetime(2000, 1, day, 12, 0, 0, tzinfo=timezone.utc),
         records={A: list(records)},
+        source=source,
     )
 
 
@@ -121,6 +124,27 @@ class TestLogRun:
 
         assert entry.status is ChangeStatus.CHANGED
         assert (entry.added, entry.removed, entry.changed) == (1, 1, 1)
+
+    def test_recursive_ttl_countdown_is_not_a_change(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        store.save(
+            _seed_snapshot(
+                1,
+                DNSRecord(type=A, name="example.com.", ttl=300, value="1.2.3.4"),
+                source="recursive",
+            )
+        )
+        store.save(
+            _seed_snapshot(
+                2,
+                DNSRecord(type=A, name="example.com.", ttl=291, value="1.2.3.4"),
+                source="recursive",
+            )
+        )
+
+        entry = log_run(store, "example.com", base_dir=_history_dir(tmp_path))
+
+        assert entry.status is ChangeStatus.NO_CHANGE
 
     def test_log_is_append_only(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
