@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from dnstool.config import BACKUPS_DIR, Config
-from dnstool.dns_engine import DNSClient
+from dnstool.dns_engine import DNSClient, DNSEngineError
 from dnstool.models import DomainDiff, DomainSnapshot, RecordType
 
 _TIMESTAMP_FMT = "%Y%m%dT%H%M%S"
@@ -202,20 +202,37 @@ class SnapshotStore:
         record_types: Iterable[RecordType] | None = None,
         max_snapshots: int | None = None,
         captured_at: datetime | None = None,
+        source: str | None = None,
     ) -> DomainSnapshot:
-        """Query a domain and persist a snapshot, then prune old ones."""
+        """Query a domain and persist a snapshot, then prune old ones.
+
+        ``source`` (default: ``config.backup_source``) selects the zone's
+        authoritative servers or the recursive resolvers. Authoritative
+        snapshots carry exact TTLs, so TTL changes show up in diffs; if the
+        authoritative servers cannot be found, the recursive resolvers are used
+        and the snapshot is marked accordingly.
+        """
         domain = normalize_domain(domain)
-        client = client or DNSClient()
+        client = client or DNSClient(self.config)
         types = (
             list(record_types)
             if record_types is not None
             else self.backup_record_types_for(domain)
         )
-        result = client.query_domain(domain, types)
+        source = source or self.config.backup_source
+        if source == "authoritative" and not client.authoritative:
+            auth_client = DNSClient(client.config, timeout=client.timeout, authoritative=True)
+            try:
+                result = auth_client.query_domain(domain, types)
+            except DNSEngineError:
+                result = client.query_domain(domain, types)
+        else:
+            result = client.query_domain(domain, types)
         snapshot = DomainSnapshot(
             domain=domain,
             captured_at=captured_at or datetime.now(timezone.utc),
             records=result.unique_records,
+            source=result.source,
         )
         self.save(snapshot)
         self.prune(domain, max_snapshots)

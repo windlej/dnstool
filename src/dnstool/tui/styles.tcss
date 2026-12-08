@@ -51,10 +51,11 @@ Screen {
 
 /* --- Chrome: Header / Footer --- */
 
+/* No borders here: Header/Footer are one line tall, and a border would
+   consume that line and hide the title and key hints entirely. */
 Header {
   background: $surface;
   color: $text;
-  border-bottom: solid $border-blurred;
 }
 
 HeaderTitle {
@@ -75,7 +76,6 @@ HeaderClock {
 
 Footer {
   background: $surface;
-  border-top: solid $border-blurred;
 }
 
 Footer > FooterKey .footer-key--key {
@@ -119,6 +119,7 @@ DataTable > .datatable--odd-row {
 #dashboard-table > .datatable--even-row,
 #checks-table > .datatable--even-row,
 #records-table > .datatable--even-row,
+#backup-table > .datatable--even-row,
 #diff-table > .datatable--even-row {
   background: $panel 42%;
 }
@@ -199,7 +200,6 @@ Button.-style-default:disabled {
   color: $text-muted;
   border: round $border-blurred;
   text-style: italic;
-  pointer: not-allowed;
 }
 
 Button.-style-flat.-primary,
@@ -259,7 +259,7 @@ Button.-style-default.-warning {
 .check-summary {
   width: 100%;
   height: auto;
-  padding: 1;
+  padding: 0 1;
   background: $panel;
   border: round $border-blurred;
   layout: horizontal;
@@ -299,7 +299,7 @@ Button.-style-default.-warning {
 
 #check-title {
   width: 1fr;
-  height: 100%;
+  height: auto;
   content-align: left middle;
   padding: 0 1;
   color: $text;
@@ -369,7 +369,8 @@ Button.-style-default.-warning {
 
 #snapshots-list {
   width: 100%;
-  height: 1fr;
+  height: auto;
+  max-height: 12;
   margin-top: 1;
 }
 
@@ -383,7 +384,128 @@ Button.-style-default.-warning {
   margin-top: 1;
 }
 
+/* --- Tabs (check screen) --- */
+
+#check-tabs {
+  height: 1fr;
+  margin-top: 1;
+}
+
+#check-tabs TabPane {
+  padding: 0;
+  height: 1fr;
+}
+
+#tab-findings {
+  layout: vertical;
+}
+
+#tab-findings #checks-table {
+  height: 1fr;
+}
+
+Tabs {
+  background: $surface;
+}
+
+Tab {
+  color: $text-muted;
+}
+
+Tab.-active {
+  color: $text;
+  text-style: bold;
+}
+
+Tabs:focus Tab.-active {
+  background: $accent;
+  color: $background;
+}
+
+/* --- Rich output panes (lookup, delegation, propagation) --- */
+
+RichLog {
+  height: 1fr;
+  background: $surface;
+  border: round $border-blurred;
+  padding: 0 1;
+  margin-top: 1;
+  scrollbar-size: 1 1;
+}
+
+RichLog:focus {
+  border: round $accent;
+}
+
+/* --- Forms --- */
+
+.form-row {
+  width: 100%;
+  height: auto;
+}
+
+.form-row Input {
+  width: 1fr;
+  margin-right: 1;
+}
+
+.form-row Select {
+  width: 16;
+  margin-right: 1;
+}
+
+.form-row Button {
+  width: auto;
+}
+
+.options-row Checkbox {
+  width: auto;
+  margin-right: 2;
+  background: transparent;
+  border: none;
+}
+
+.status-banner {
+  width: 100%;
+  height: auto;
+  padding: 0 1;
+  margin-top: 1;
+  background: $panel;
+  color: $text;
+  text-style: bold;
+  border: round $border-blurred;
+}
+
+.status-line {
+  width: 100%;
+  height: auto;
+  padding: 0 1;
+  color: $text-muted;
+}
+
+SelectionList {
+  height: auto;
+  max-height: 12;
+  margin-top: 1;
+  background: $surface;
+  border: round $border-blurred;
+}
+
+SelectionList:focus {
+  border: round $accent;
+}
+
+#backup-table {
+  height: 1fr;
+  margin-top: 1;
+}
+
 /* --- Domain Input Modal --- */
+
+DomainPrompt {
+  align: center middle;
+  background: $background 60%;
+}
 
 .domain-input-container {
   width: 60;

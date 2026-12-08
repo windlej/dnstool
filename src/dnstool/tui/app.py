@@ -1,115 +1,56 @@
+"""dnstool Textual application.
+
+The dashboard is the base screen; every other screen is pushed on top of it
+and closed with Escape, so the screen stack never grows without bound.
+Global keys open each tool from anywhere (when no text input has focus).
+"""
+
 from __future__ import annotations
 
 from functools import partial
 
-from textual.app import App, ComposeResult
+from textual.app import App
+from textual.binding import Binding
 from textual.command import Hit, Hits, Provider
-from textual.containers import Container
-from textual.screen import Screen
-from textual.widgets import Button, Footer, Header, Input, Label, Static
 
-from dnstool.config import Config
-from dnstool.tui.screens.check import CheckScreen
+from dnstool.config import Config, load_config
 from dnstool.tui.screens.dashboard import Dashboard
-from dnstool.tui.screens.diff import DiffScreen
 from dnstool.tui.theme import DNSTOOL_THEME
+from dnstool.tui.widgets import DomainPrompt
 
-
-class DomainInputScreen(Screen[None]):
-    CSS_PATH = "styles.tcss"
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
-    def __init__(
-        self,
-        mode: str = "check",
-        config: Config | None = None,
-    ) -> None:
-        super().__init__()
-        self.mode = mode
-        self.config = config
-
-    def compose(self) -> ComposeResult:
-        title = {
-            "check": "Check Domain",
-            "backup": "Backup Domain",
-            "diff": "Diff Domain",
-        }.get(self.mode, "Enter Domain")
-        with Container(classes="domain-input-container"):
-            yield Label(title, id="domain-input-title")
-            yield Input(placeholder="e.g. example.com", id="domain-input")
-            with Container(classes="domain-input-buttons"):
-                yield Button("Submit", id="submit-btn", variant="primary")
-                yield Button("Cancel", id="cancel-btn", variant="default")
-
-    def on_input_changed(self, event: Input.Changed) -> None:
-        submit_btn = self.query_one("#submit-btn", Button)
-        submit_btn.disabled = not event.input.value.strip()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "submit-btn":
-            self._submit()
-        elif event.button.id == "cancel-btn":
-            self.action_cancel()
-
-    def _submit(self) -> None:
-        domain = self.query_one("#domain-input", Input).value.strip()
-        if not domain:
-            return
-        app = self.app
-        cfg = getattr(app, "config", self.config)
-        if self.mode == "check":
-            app.push_screen(CheckScreen(domain=domain, config=cfg))
-        elif self.mode == "backup":
-            from dnstool.tui.screens.backup import BackupScreen
-
-            app.push_screen(BackupScreen(domain=domain, config=cfg))
-        elif self.mode == "diff":
-            app.push_screen(DiffScreen(domain=domain, config=cfg))
-        else:
-            app.push_screen(CheckScreen(domain=domain, config=cfg))
-
-    def action_cancel(self) -> None:
-        self.app.pop_screen()
+#: (key, action, label, prompt title) for tools that start from a name.
+TOOLS: list[tuple[str, str, str, str]] = [
+    ("c", "check", "Check", "Audit domain"),
+    ("l", "lookup", "Lookup", "Look up / trace a name"),
+    ("n", "delegation", "Delegation", "Delegation & nameservers for"),
+    ("p", "propagation", "Propagation", "Propagation of a name"),
+    ("b", "backup", "Backup", "Back up domain"),
+    ("d", "diff", "Diff", "Diff snapshots of"),
+]
 
 
 class DnstoolCommandProvider(Provider):
-    """Command palette provider for dnstool operations."""
+    """Command palette (Ctrl+P) entries for every tool."""
 
     async def search(self, query: str) -> Hits:
         matcher = self.matcher(query)
-        commands = [
-            ("check", "Run DNS compliance check"),
-            ("backup", "Take a DNS backup snapshot"),
-            ("diff", "Compare two snapshots"),
-            ("track", "Manage tracked domains"),
-            ("dashboard", "Go to the dashboard"),
+        app = self.app
+        assert isinstance(app, DnstoolApp)
+        entries = [(label, f"Open {title.lower()}", action) for _, action, label, title in TOOLS]
+        entries += [
+            ("Track", "Manage tracked domains", "track"),
+            ("Dashboard", "Go back to the dashboard", "home"),
         ]
-        for label, help_text in commands:
-            if matcher.match(label):
+        for label, help_text, action in entries:
+            score = matcher.match(label)
+            if score > 0:
                 yield Hit(
-                    score=1.0,
-                    match_display=label,
-                    command=partial(self._dispatch, label),
+                    score=score,
+                    match_display=matcher.highlight(label),
+                    command=partial(app.run_tool, action),
                     text=label,
                     help=help_text,
                 )
-
-    def _dispatch(self, action: str) -> None:
-        app = self.app
-        assert isinstance(app, DnstoolApp)
-        if action == "check":
-            app.push_screen(DomainInputScreen(mode="check", config=app.config))
-        elif action == "backup":
-            app.push_screen(DomainInputScreen(mode="backup", config=app.config))
-        elif action == "diff":
-            app.push_screen(DomainInputScreen(mode="diff", config=app.config))
-        elif action == "track":
-            from dnstool.tui.screens.track import TrackScreen
-
-            app.push_screen(TrackScreen(config=app.config))
-        elif action == "dashboard":
-            app.push_screen(Dashboard(config=app.config))
 
 
 class DnstoolApp(App[None]):
@@ -117,37 +58,88 @@ class DnstoolApp(App[None]):
 
     TITLE = "dnstool"
     CSS_PATH = "styles.tcss"
-    COMMANDS = {DnstoolCommandProvider}
+    COMMANDS = App.COMMANDS | {DnstoolCommandProvider}
     BINDINGS = [
-        ("tab", "focus_next", "Next"),
-        ("shift+tab", "focus_previous", "Previous"),
+        *[Binding(key, f"tool('{action}')", label) for key, action, label, _ in TOOLS],
+        Binding("t", "tool('track')", "Track"),
+        Binding("h", "home", "Home", show=False),
+        Binding("q", "quit", "Quit"),
     ]
 
     def __init__(self, config: Config | None = None) -> None:
         super().__init__()
-        self.config = config
+        self.config = config or load_config()
         self.register_theme(DNSTOOL_THEME)
         self.theme = DNSTOOL_THEME.name
-
-    def compose(self) -> ComposeResult:
-        yield Header()
-        yield Static("Loading...", id="loading")
-        yield Footer()
 
     def on_mount(self) -> None:
         self.push_screen(Dashboard(config=self.config))
 
-    def action_check_domain(self, domain: str | None = None) -> None:
-        if domain is None:
-            self.push_screen(DomainInputScreen(mode="check", config=self.config))
+    # -- navigation ---------------------------------------------------------
+
+    def action_home(self) -> None:
+        while len(self.screen_stack) > 2:
+            self.pop_screen()
+
+    def action_tool(self, action: str) -> None:
+        self.run_tool(action)
+
+    def run_tool(self, action: str, name: str | None = None) -> None:
+        """Open a tool, prompting for a name first when one is needed."""
+        if action == "home":
+            self.action_home()
             return
-        self.push_screen(CheckScreen(domain=domain, config=self.config))
+        if action == "track":
+            from dnstool.tui.screens.track import TrackScreen
+
+            self.push_screen(TrackScreen(config=self.config))
+            return
+        if action == "lookup" and name is None:
+            from dnstool.tui.screens.lookup import LookupScreen
+
+            self.push_screen(LookupScreen(config=self.config))
+            return
+        if name is None:
+            title = next(t for _, a, _, t in TOOLS if a == action)
+            self.push_screen(DomainPrompt(title), partial(self._open_with, action))
+            return
+        self._open_with(action, name)
+
+    def _open_with(self, action: str, name: str | None) -> None:
+        if not name:
+            return
+        cfg = self.config
+        if action == "check":
+            from dnstool.tui.screens.check import CheckScreen
+
+            self.push_screen(CheckScreen(domain=name, config=cfg))
+        elif action == "lookup":
+            from dnstool.tui.screens.lookup import LookupScreen
+
+            self.push_screen(LookupScreen(config=cfg, name=name))
+        elif action == "delegation":
+            from dnstool.tui.screens.delegation import DelegationScreen
+
+            self.push_screen(DelegationScreen(domain=name, config=cfg))
+        elif action == "propagation":
+            from dnstool.tui.screens.propagation import PropagationScreen
+
+            self.push_screen(PropagationScreen(name=name, config=cfg))
+        elif action == "backup":
+            from dnstool.tui.screens.backup import BackupScreen
+
+            self.push_screen(BackupScreen(domain=name, config=cfg))
+        elif action == "diff":
+            from dnstool.tui.screens.diff import DiffScreen
+
+            self.push_screen(DiffScreen(domain=name, config=cfg))
+
+    # Backwards-compatible entry points.
+    def action_check_domain(self, domain: str | None = None) -> None:
+        self.run_tool("check", domain)
 
     def action_diff_domain(self, domain: str | None = None) -> None:
-        if domain is None:
-            self.push_screen(DomainInputScreen(mode="diff", config=self.config))
-            return
-        self.push_screen(DiffScreen(domain=domain, config=self.config))
+        self.run_tool("diff", domain)
 
     def action_go_dashboard(self) -> None:
-        self.push_screen(Dashboard(config=self.config))
+        self.action_home()

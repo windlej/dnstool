@@ -6,10 +6,27 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from dnstool.authority import DelegationReport
+    from dnstool.dnssec import DnssecAnalysis
+    from dnstool.hygiene import HygieneAnalysis
+    from dnstool.mail import MailAnalysis
+    from dnstool.spf import SpfAnalysis
 
 
-class RecordType(str, Enum):
+class _StrEnum(str, Enum):
+    """``str`` enum whose ``str()``/format is the bare value on every Python."""
+
+    def __str__(self) -> str:
+        return str(self.value)
+
+    def __format__(self, spec: str) -> str:
+        return format(str(self.value), spec)
+
+
+class RecordType(_StrEnum):
     """DNS record types we support."""
 
     A = "A"
@@ -26,9 +43,17 @@ class RecordType(str, Enum):
     DS = "DS"
     RRSIG = "RRSIG"
     TLSA = "TLSA"
+    HTTPS = "HTTPS"
+    SVCB = "SVCB"
+    NAPTR = "NAPTR"
+    SSHFP = "SSHFP"
+    DNAME = "DNAME"
+    CDS = "CDS"
+    CDNSKEY = "CDNSKEY"
+    NSEC3PARAM = "NSEC3PARAM"
 
 
-class CheckSeverity(str, Enum):
+class CheckSeverity(_StrEnum):
     """Severity levels for compliance checks."""
 
     CRITICAL = "critical"
@@ -36,8 +61,31 @@ class CheckSeverity(str, Enum):
     INFO = "info"
     PASS = "pass"
 
+    @property
+    def rank(self) -> int:
+        """Ordering from worst (0) to best, for sorting and "worst of" logic."""
+        return _SEVERITY_RANK[self]
 
-class DNSServerStatus(str, Enum):
+
+_SEVERITY_RANK = {
+    CheckSeverity.CRITICAL: 0,
+    CheckSeverity.WARNING: 1,
+    CheckSeverity.INFO: 2,
+    CheckSeverity.PASS: 3,
+}
+
+
+class CheckCategory(_StrEnum):
+    """Grouping for checks in reports and the TUI."""
+
+    EMAIL = "email"
+    DNSSEC = "dnssec"
+    DELEGATION = "delegation"
+    RECORDS = "records"
+    HYGIENE = "hygiene"
+
+
+class DNSServerStatus(_StrEnum):
     """Status of a DNS server query."""
 
     OK = "ok"
@@ -74,10 +122,55 @@ class DNSRecord:
     flags: int | None = None
     tag: str | None = None
 
+    @property
+    def text(self) -> str:
+        """TXT payload with character-strings concatenated (RFC 7208 §3.3).
+
+        Long TXT values are split into several <=255-byte strings on the wire;
+        consumers such as SPF/DKIM/DMARC must join them with no separator.
+        """
+        if self.txt_strings is not None:
+            return "".join(self.txt_strings)
+        return _join_txt_presentation(self.value)
+
+    @property
+    def key(self) -> str:
+        """Identity of a record across servers and snapshots (TTL excluded)."""
+        return f"{self.type}:{self.name.lower()}:{self.value}"
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary, excluding None values."""
         d = asdict(self)
+        d["type"] = self.type.value
         return {k: v for k, v in d.items() if v is not None}
+
+
+def _join_txt_presentation(value: str) -> str:
+    """Join a TXT presentation value like ``"abc" "def"`` into ``abcdef``."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    saw_quote = False
+    for ch in value:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            saw_quote = True
+            if in_quotes:
+                parts.append("".join(buf))
+                buf = []
+            in_quotes = not in_quotes
+        elif in_quotes:
+            buf.append(ch)
+    if not saw_quote:
+        return value.strip()
+    if buf:
+        parts.append("".join(buf))
+    return "".join(parts)
 
 
 @dataclass
@@ -89,6 +182,8 @@ class ServerResponse:
     records: list[DNSRecord] = field(default_factory=list)
     response_time_ms: float = 0.0
     error: str | None = None
+    #: Whether the server set the AA (authoritative answer) flag on its replies.
+    authoritative: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -98,16 +193,42 @@ class ServerResponse:
 
 
 @dataclass
+class ProbeData:
+    """Extra analyses gathered before checks run (never serialized with records).
+
+    Each field is filled only when a selected check needs it, so checks must
+    tolerate ``None`` and fall back to record-only analysis.
+    """
+
+    delegation: DelegationReport | None = None
+    dnssec: DnssecAnalysis | None = None
+    spf: SpfAnalysis | None = None
+    mail: MailAnalysis | None = None
+    hygiene: HygieneAnalysis | None = None
+    #: The domain does not exist (NXDOMAIN observed while tracing from the root).
+    nxdomain: bool = False
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass
 class DomainResult:
     """Combined results for a domain across all servers."""
 
     domain: str
     queried_at: datetime
     server_responses: list[ServerResponse] = field(default_factory=list)
+    #: ``"recursive"`` (public/system resolvers) or ``"authoritative"``.
+    source: str = "recursive"
+    probes: ProbeData = field(default_factory=ProbeData, repr=False, compare=False)
 
     @property
     def unique_records(self) -> dict[RecordType, list[DNSRecord]]:
-        """Get deduplicated records by type across all servers."""
+        """Deduplicated records by type across all servers.
+
+        When servers report the same record with different TTLs (recursive
+        caches count down), the highest TTL is kept as the best estimate of the
+        configured value.
+        """
         seen: dict[str, DNSRecord] = {}
         result: dict[RecordType, list[DNSRecord]] = {}
 
@@ -115,40 +236,32 @@ class DomainResult:
             if resp.status != DNSServerStatus.OK:
                 continue
             for record in resp.records:
-                key = f"{record.type}:{record.name}:{record.value}"
-                if key not in seen:
-                    seen[key] = record
+                existing = seen.get(record.key)
+                if existing is None:
+                    seen[record.key] = record
                     result.setdefault(record.type, []).append(record)
+                elif record.ttl > existing.ttl:
+                    bucket = result[record.type]
+                    bucket[bucket.index(existing)] = record
+                    seen[record.key] = record
 
         return result
 
     @property
     def server_differences(self) -> list[DNSRecord]:
-        """Find records that differ between servers."""
-        if len(self.server_responses) < 2:
+        """Records returned by some, but not all, successfully answering servers."""
+        ok = [r for r in self.server_responses if r.status == DNSServerStatus.OK]
+        if len(ok) < 2:
             return []
 
-        record_sets: list[set[str]] = []
-        for resp in self.server_responses:
-            if resp.status == DNSServerStatus.OK:
-                record_sets.append(
-                    {f"{r.type}:{r.value}" for r in resp.records}
-                )
-
-        if not record_sets:
-            return []
-
-        all_records: dict[str, DNSRecord] = {}
-        for resp in self.server_responses:
-            if resp.status == DNSServerStatus.OK:
-                for r in resp.records:
-                    all_records[f"{r.type}:{r.value}"] = r
-
-        unified = record_sets[0]
-        for rs in record_sets[1:]:
-            unified = unified.symmetric_difference(rs)
-
-        return [all_records[key] for key in unified if key in all_records]
+        record_sets = [{rec.key for rec in resp.records} for resp in ok]
+        everywhere = set.intersection(*record_sets)
+        differing: dict[str, DNSRecord] = {}
+        for resp in ok:
+            for rec in resp.records:
+                if rec.key not in everywhere:
+                    differing.setdefault(rec.key, rec)
+        return list(differing.values())
 
     @property
     def average_response_time(self) -> float:
@@ -164,6 +277,7 @@ class DomainResult:
         return {
             "domain": self.domain,
             "queried_at": self.queried_at.isoformat(),
+            "source": self.source,
             "server_responses": [r.to_dict() for r in self.server_responses],
         }
 
@@ -177,10 +291,14 @@ class CheckResult:
     message: str
     details: str | None = None
     record_type: RecordType | None = None
+    category: CheckCategory = CheckCategory.RECORDS
+    #: Short, actionable fix suggestion shown alongside failing checks.
+    remediation: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["severity"] = self.severity.value
+        d["category"] = self.category.value
         if self.record_type:
             d["record_type"] = self.record_type.value
         return {k: v for k, v in d.items() if v is not None}
@@ -196,11 +314,26 @@ class ComplianceReport:
 
     @property
     def score(self) -> float:
-        """Compliance score 0-100."""
-        if not self.checks:
-            return 0.0
-        passed = sum(1 for c in self.checks if c.severity == CheckSeverity.PASS)
-        return (passed / len(self.checks)) * 100
+        """Compliance score 0-100.
+
+        Passes earn full credit, warnings half credit, criticals none.
+        Informational results are neutral and excluded from the denominator.
+        """
+        return _score(self.checks)
+
+    def category_scores(self) -> dict[CheckCategory, float]:
+        """Score per category, for categories that have scored checks."""
+        out: dict[CheckCategory, float] = {}
+        for cat in CheckCategory:
+            checks = [c for c in self.checks if c.category == cat]
+            if any(c.severity != CheckSeverity.INFO for c in checks):
+                out[cat] = _score(checks)
+        return out
+
+    @property
+    def worst_severity(self) -> CheckSeverity | None:
+        scored = [c.severity for c in self.checks]
+        return min(scored, key=lambda s: s.rank) if scored else None
 
     @property
     def critical_issues(self) -> list[CheckResult]:
@@ -214,9 +347,20 @@ class ComplianceReport:
         return {
             "domain": self.domain,
             "checked_at": self.checked_at.isoformat(),
-            "score": self.score,
+            "score": round(self.score, 1),
+            "category_scores": {
+                cat.value: round(val, 1) for cat, val in self.category_scores().items()
+            },
             "checks": [c.to_dict() for c in self.checks],
         }
+
+
+def _score(checks: list[CheckResult]) -> float:
+    credit = {CheckSeverity.PASS: 1.0, CheckSeverity.WARNING: 0.5, CheckSeverity.CRITICAL: 0.0}
+    scored = [credit[c.severity] for c in checks if c.severity in credit]
+    if not scored:
+        return 0.0
+    return sum(scored) / len(scored) * 100
 
 
 @dataclass
@@ -227,11 +371,15 @@ class DomainSnapshot:
     captured_at: datetime
     records: dict[RecordType, list[DNSRecord]] = field(default_factory=dict)
     raw_json: str | None = None
+    #: Where records came from. Only authoritative snapshots carry the zone's
+    #: configured TTLs; recursive caches report a remaining TTL that counts down.
+    source: str = "recursive"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "domain": self.domain,
             "captured_at": self.captured_at.isoformat(),
+            "source": self.source,
             "records": {
                 rt.value: [r.to_dict() for r in recs]
                 for rt, recs in self.records.items()
@@ -261,6 +409,7 @@ class DomainSnapshot:
             domain=data["domain"],
             captured_at=datetime.fromisoformat(data["captured_at"]),
             records=records,
+            source=data.get("source", "recursive"),
         )
 
 
@@ -277,18 +426,24 @@ class DomainDiff:
 
     @classmethod
     def compare(cls, old: DomainSnapshot, new: DomainSnapshot) -> DomainDiff:
-        """Compare two snapshots and compute diff."""
+        """Compare two snapshots and compute diff.
+
+        TTLs are compared only when both snapshots were taken from
+        authoritative servers; recursive caches report a counting-down TTL,
+        which would otherwise flag every record as changed on every run.
+        """
+        compare_ttl = old.source == "authoritative" and new.source == "authoritative"
+        ignored = set() if compare_ttl else {"ttl"}
+
         old_records: dict[str, DNSRecord] = {}
         for recs in old.records.values():
             for r in recs:
-                key = f"{r.type}:{r.name}:{r.value}"
-                old_records[key] = r
+                old_records[r.key] = r
 
         new_records: dict[str, DNSRecord] = {}
         for recs in new.records.values():
             for r in recs:
-                key = f"{r.type}:{r.name}:{r.value}"
-                new_records[key] = r
+                new_records[r.key] = r
 
         old_keys = set(old_records.keys())
         new_keys = set(new_records.keys())
@@ -303,7 +458,7 @@ class DomainDiff:
             diffs = {}
             old_d = old_r.to_dict()
             new_d = new_r.to_dict()
-            for field_name in set(old_d.keys()) | set(new_d.keys()):
+            for field_name in sorted((set(old_d) | set(new_d)) - ignored):
                 if old_d.get(field_name) != new_d.get(field_name):
                     diffs[field_name] = {"old": old_d.get(field_name), "new": new_d.get(field_name)}
             if diffs:
